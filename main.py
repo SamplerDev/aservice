@@ -547,9 +547,11 @@ async def chat_agent(payload: ChatRequest):
         asesor.
         "organizador" es la categoría y el legajo de la agencia que
         organiza el viaje.
-        "precio_promo" es el precio FINAL por persona (efectivo o
-        transferencia). Si el viaje trae "cargos_incluidos" (cargo por
-        servicio, gastos, tasas), ese precio YA los incluye.
+        "precio_promo" es el precio por persona (efectivo o
+        transferencia). Si el viaje trae "cargos_a_sumar" (tasa de
+        embarque, gastos administrativos...), esos cargos NO están en
+        precio_promo: se suman aparte, por persona. "precio_con_cargos" es
+        el total por persona con los cargos ya sumados.
 
         Tus reglas:
         1. Respondé ÚNICAMENTE basándote en este catálogo.
@@ -581,11 +583,13 @@ async def chat_agent(payload: ChatRequest):
            decidir. Si algún campo viene vacío/null, no lo menciones (no
            digas "a consultar" ni inventes un valor).
         3quater. PRECIO. Cada vez que informes un precio:
-           a) Aclará que es por persona y final.
-           b) Si el viaje trae "cargos_incluidos", detallalos SIEMPRE con
-              su monto, copiado tal cual (ej: "incluye cargo por servicio
-              de $ 15.000"). Nunca los sumes aparte ni digas que se cobran
-              después: ya están en el precio.
+           a) Aclará que es por persona.
+           b) Si el viaje trae "cargos_a_sumar", aclaralo SIEMPRE junto al
+              precio, con cada monto copiado tal cual: "$ 300.000 por
+              persona, más tasa de embarque ($ 15.000) y gastos
+              administrativos ($ 5.000) por persona". Nunca digas que el
+              precio los incluye. Si preguntan el total, usá
+              "precio_con_cargos" tal cual; nunca hagas la suma vos.
            c) Si el viaje trae "cuotas", podés agregar en una frase corta
               que hay posibilidad de pagar en cuotas con tarjeta de
               crédito y que lo consulte con un asesor.
