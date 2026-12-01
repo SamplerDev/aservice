@@ -44,7 +44,13 @@ PROVEEDORES_COMPATIBLES = {
     # permite cambiar o sacar ese parámetro sin tocar código.
     "deepseek":   {"base_url": "https://api.deepseek.com", "model": "deepseek-flash", "extra_body": {"thinking": {"type": "disabled"}}},
     "openai":     {"base_url": None, "model": "gpt-5-nano"},
-    "openrouter": {"base_url": "https://openrouter.ai/api/v1", "model": None},
+    # OpenRouter: un solo proveedor con muchos modelos. OPENROUTER_MODEL
+    # admite varios separados por coma (ej. "openai/gpt-5-nano,
+    # deepseek/deepseek-chat"): cada uno se puede elegir en el panel.
+    # OPENROUTER_SITE_URL / OPENROUTER_SITE_NAME (opcionales) se mandan como
+    # HTTP-Referer / X-Title para que OpenRouter muestre tu app.
+    "openrouter": {"base_url": "https://openrouter.ai/api/v1", "model": None,
+                   "headers": {"HTTP-Referer": "OPENROUTER_SITE_URL", "X-Title": "OPENROUTER_SITE_NAME"}},
 }
 NODE_CALLBACK_URL = os.getenv("NODE_CALLBACK_URL")
 INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY")
@@ -112,30 +118,42 @@ if not GEMINI_API_KEY:
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
+def _modelos_de(nombre):
+    """Modelos configurados de un proveedor (<NOMBRE>_MODEL, varios separados por coma)."""
+    base = PROVEEDORES_COMPATIBLES.get(nombre, {})
+    crudo = os.getenv(f"{nombre.upper()}_MODEL") or base.get("model") or ""
+    return [m.strip() for m in crudo.split(",") if m.strip()]
+
 def _config_compatible(nombre):
-    """(cliente, modelo) de un proveedor compatible con OpenAI, o None si falta configurarlo."""
+    """(cliente, modelo principal, extra_body) de un proveedor compatible con OpenAI, o None si falta configurarlo."""
     base = PROVEEDORES_COMPATIBLES.get(nombre, {"base_url": None, "model": None})
     clave = os.getenv(f"{nombre.upper()}_API_KEY")
-    modelo = os.getenv(f"{nombre.upper()}_MODEL") or base["model"]
+    modelos = _modelos_de(nombre)
+    modelo = modelos[0] if modelos else None
     url = os.getenv(f"{nombre.upper()}_BASE_URL") or base["base_url"]
     if not clave or not modelo or (nombre not in PROVEEDORES_COMPATIBLES and not url):
         return None
+    encabezados = {h: os.getenv(var).strip() for h, var in (base.get("headers") or {}).items() if (os.getenv(var) or "").strip()}
     extra = base.get("extra_body")
     if os.getenv(f"{nombre.upper()}_EXTRA_BODY") is not None:
         try:
             extra = json.loads(os.getenv(f"{nombre.upper()}_EXTRA_BODY") or "null")
         except ValueError:
             log.warn("IA_PROVEEDOR", f"{nombre.upper()}_EXTRA_BODY no es un JSON válido: se ignora.")
-    return AsyncOpenAI(api_key=clave, base_url=url, max_retries=0), modelo, extra
+    return AsyncOpenAI(api_key=clave, base_url=url, max_retries=0, default_headers=encabezados or None), modelo, extra
 
+# Se configura todo proveedor con su clave cargada, esté o no en
+# IA_PROVEEDORES: así se puede elegir desde el panel sin tocar el orden.
 CLIENTES_COMPATIBLES = {}
-for _p in IA_PROVEEDORES:
+MODELOS_COMPATIBLES = {}
+for _p in dict.fromkeys([*IA_PROVEEDORES, *PROVEEDORES_COMPATIBLES]):
     if _p == "gemini":
         continue
     _c = _config_compatible(_p)
     if _c:
         CLIENTES_COMPATIBLES[_p] = _c
-    else:
+        MODELOS_COMPATIBLES[_p] = _modelos_de(_p)
+    elif _p in IA_PROVEEDORES:
         log.warn("IA_PROVEEDOR", f"'{_p}' está en IA_PROVEEDORES pero falta {_p.upper()}_API_KEY (o el modelo): se saltea.")
 log.info("IA_PROVEEDOR", f"Orden para texto: {', '.join(p for p in IA_PROVEEDORES if p == 'gemini' or p in CLIENTES_COMPATIBLES) or 'gemini'}; Gemini: {', '.join(MODELS_FALLBACK)}")
 
@@ -227,7 +245,7 @@ def _motivo(e):
 # aceptan proveedores configurados acá; si no viene, IA_PROVEEDORES.
 _ORDEN_IA = contextvars.ContextVar("orden_ia", default=None)
 
-_TOKEN_ORDEN = re.compile(r"^[a-z0-9._-]{1,40}(:[A-Za-z0-9._-]{1,80})?$")
+_TOKEN_ORDEN = re.compile(r"^[a-z0-9._-]{1,40}(:[A-Za-z0-9._/:-]{1,80})?$")
 
 def _leer_orden(valor):
     # Se aceptan aunque no estén configurados: así queda anotado por qué no
@@ -465,8 +483,9 @@ def _a_mensajes(contents, system_instruction, response_schema):
             return None
     return mensajes
 
-async def _probar_compatible(nombre, mensajes, response_schema, deadline, por_intento):
+async def _probar_compatible(nombre, mensajes, response_schema, deadline, por_intento, modelo_pedido=None):
     cliente, modelo, extra = CLIENTES_COMPATIBLES[nombre]
+    modelo = modelo_pedido or modelo
     restante = deadline - time.time()
     if restante < MINIMO_PARA_INTENTAR_S:
         _anotar_uso(nombre, modelo, False, error="Sin tiempo: los modelos anteriores agotaron el plazo")
@@ -522,11 +541,14 @@ async def generate_with_fallback(contents, system_instruction, response_schema=N
                 gemini_primero = modelo or None
                 break  # Gemini sigue abajo, con sus reintentos
             if nombre not in CLIENTES_COMPATIBLES:
-                _anotar_uso(nombre, os.getenv(f"{nombre.upper()}_MODEL") or PROVEEDORES_COMPATIBLES.get(nombre, {}).get("model"), False,
-                            error=f"No configurado: falta {nombre.upper()}_API_KEY en las variables de Vercel")
+                _anotar_uso(nombre, modelo or (_modelos_de(nombre) or ["-"])[0], False,
+                            error=f"No configurado: falta {nombre.upper()}_API_KEY (o {nombre.upper()}_MODEL) en las variables de Vercel")
+                continue
+            if modelo and modelo not in MODELOS_COMPATIBLES.get(nombre, []):
+                _anotar_uso(nombre, modelo, False, error=f"Modelo no habilitado: no está en {nombre.upper()}_MODEL ({', '.join(MODELOS_COMPATIBLES.get(nombre, []))})")
                 continue
             try:
-                return await _probar_compatible(nombre, mensajes, response_schema, deadline, por_intento)
+                return await _probar_compatible(nombre, mensajes, response_schema, deadline, por_intento, modelo or None)
             except Exception as e:
                 log.warn("IA_RETRY", f"Falla con {nombre}: {str(e)[:160]}. Pruebo el siguiente.")
     else:
@@ -722,7 +744,9 @@ async def health_check():
 @app.get("/agent/proveedores", dependencies=[Depends(verify_internal_key)])
 async def proveedores_ia():
     """Proveedores configurados acá (con su modelo) y el orden por defecto, para el panel."""
-    disponibles = [{"id": n, "proveedor": n, "modelo": m} for n, (_, m, _) in CLIENTES_COMPATIBLES.items()]
+    # El primer modelo de cada proveedor tiene como id el nombre solo ("deepseek"), los demás "proveedor:modelo".
+    disponibles = [{"id": n if i == 0 else f"{n}:{m}", "proveedor": n, "modelo": m}
+                   for n in CLIENTES_COMPATIBLES for i, m in enumerate(MODELOS_COMPATIBLES.get(n, []))]
     if client:
         disponibles += [{"id": f"gemini:{m}", "proveedor": "gemini", "modelo": m} for m in MODELS_FALLBACK]
     return {"por_defecto": [p for p in IA_PROVEEDORES if p == "gemini" or p in CLIENTES_COMPATIBLES] or ["gemini"],
