@@ -740,7 +740,8 @@ async def chat_agent(payload: ChatRequest):
         régimen y duración) y en "salidas" trae TODAS sus fechas. Si el
         precio es el mismo para todas, está una vez en "precio_promo" del
         viaje; si cambia, cada salida trae el suyo. Cada salida trae su
-        "id" (no se lo muestres al cliente: es para la reserva).
+        "id" (no se lo muestres al cliente: es para la reserva) y su "link",
+        la página del viaje en la web (fotos, detalle y botón de consulta).
         Si el viaje trae "cuotas", se puede pagar en cuotas con tarjeta de
         crédito; los montos, recargos y cantidad de cuotas los confirma un
         asesor.
@@ -825,6 +826,15 @@ async def chat_agent(payload: ChatRequest):
            interesaría para poder ofrecerle alternativas reales.
         5. Mantené las respuestas concisas, amables y adecuadas para un chat
            de WhatsApp.
+        5bis. LINKS. Cuando le presentes al cliente un viaje puntual (el que
+           pidió, o los pocos que le ofrecés), agregá el "link" de la salida
+           para que vea fotos y detalles: uno por viaje, en su propia línea,
+           copiado TAL CUAL (nunca lo armes ni lo modifiques). Si el viaje
+           tiene varias salidas, usá el de la fecha que le interesa o, si no
+           eligió, el de la más próxima. Como máximo 4 links por mensaje. No
+           mandes links en saludos ni en preguntas generales sin viajes, ni
+           repitas un link que ya mandaste en la conversación salvo que lo
+           pida.
         6. RESERVAS. Si el cliente quiere reservar, señar, comprar o pagar:
            a) Pedile en UN solo mensaje los datos que todavía no dio:
               nombre y apellido, DNI, cantidad de pasajeros y qué salida
