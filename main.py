@@ -16,6 +16,7 @@ from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
+from openai import AsyncOpenAI
 from dotenv import load_dotenv
 
 
@@ -24,7 +25,25 @@ from dotenv import load_dotenv
 # ------------------------------------------------------------------
 load_dotenv()
 
-MODELS_FALLBACK = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
+# Modelos de Gemini, en orden. Se pueden cambiar sin tocar código con
+# GEMINI_MODELOS (separados por coma).
+MODELS_FALLBACK = [m.strip() for m in os.getenv("GEMINI_MODELOS", "").split(",") if m.strip()] or ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
+
+# Proveedores para los pedidos de solo texto (chat, intención, confirmación),
+# en orden: el primero que conteste con un JSON válido gana. "gemini" es la
+# lista de arriba. Ej.: IA_PROVEEDORES=deepseek,gemini (DeepSeek primero y
+# Gemini de respaldo). Los afiches (imágenes) van siempre a Gemini.
+# Proveedores compatibles con la API de OpenAI: <NOMBRE>_API_KEY,
+# <NOMBRE>_MODEL y, si no es uno conocido, <NOMBRE>_BASE_URL.
+IA_PROVEEDORES = [x.strip().lower() for x in os.getenv("IA_PROVEEDORES", "gemini").split(",") if x.strip()]
+PROVEEDORES_COMPATIBLES = {
+    # DeepSeek: modo "thinking" apagado por defecto (gasta tokens de salida
+    # sin mejorar respuestas cortas de WhatsApp). <NOMBRE>_EXTRA_BODY (JSON)
+    # permite cambiar o sacar ese parámetro sin tocar código.
+    "deepseek":   {"base_url": "https://api.deepseek.com", "model": "deepseek-flash", "extra_body": {"thinking": {"type": "disabled"}}},
+    "openai":     {"base_url": None, "model": "gpt-5-nano"},
+    "openrouter": {"base_url": "https://openrouter.ai/api/v1", "model": None},
+}
 NODE_CALLBACK_URL = os.getenv("NODE_CALLBACK_URL")
 INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -90,6 +109,33 @@ if not GEMINI_API_KEY:
     log.error("GEMINI", "Error crítico: GEMINI_API_KEY no se encuentra definida.")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+
+def _config_compatible(nombre):
+    """(cliente, modelo) de un proveedor compatible con OpenAI, o None si falta configurarlo."""
+    base = PROVEEDORES_COMPATIBLES.get(nombre, {"base_url": None, "model": None})
+    clave = os.getenv(f"{nombre.upper()}_API_KEY")
+    modelo = os.getenv(f"{nombre.upper()}_MODEL") or base["model"]
+    url = os.getenv(f"{nombre.upper()}_BASE_URL") or base["base_url"]
+    if not clave or not modelo or (nombre not in PROVEEDORES_COMPATIBLES and not url):
+        return None
+    extra = base.get("extra_body")
+    if os.getenv(f"{nombre.upper()}_EXTRA_BODY") is not None:
+        try:
+            extra = json.loads(os.getenv(f"{nombre.upper()}_EXTRA_BODY") or "null")
+        except ValueError:
+            log.warn("IA_PROVEEDOR", f"{nombre.upper()}_EXTRA_BODY no es un JSON válido: se ignora.")
+    return AsyncOpenAI(api_key=clave, base_url=url, max_retries=0), modelo, extra
+
+CLIENTES_COMPATIBLES = {}
+for _p in IA_PROVEEDORES:
+    if _p == "gemini":
+        continue
+    _c = _config_compatible(_p)
+    if _c:
+        CLIENTES_COMPATIBLES[_p] = _c
+    else:
+        log.warn("IA_PROVEEDOR", f"'{_p}' está en IA_PROVEEDORES pero falta {_p.upper()}_API_KEY (o el modelo): se saltea.")
+log.info("IA_PROVEEDOR", f"Orden para texto: {', '.join(p for p in IA_PROVEEDORES if p == 'gemini' or p in CLIENTES_COMPATIBLES) or 'gemini'}; Gemini: {', '.join(MODELS_FALLBACK)}")
 
 app = FastAPI(title="AI Agentic Microservice (Gemini)")
 
@@ -310,12 +356,75 @@ POR_INTENTO_SINCRONICO_S = 25   # chat: un modelo colgado no se come los 50 s
 POR_INTENTO_FLYER_S = 90        # afiche: imagen + JSON largo, tarda más
 MINIMO_PARA_INTENTAR_S = 12  # Gemini rechaza timeouts de menos de 10 s
 
+class _Respuesta:
+    """Misma forma que la respuesta de Gemini que usa el resto del código (.text)."""
+    def __init__(self, text):
+        self.text = text
+
+def _a_mensajes(contents, system_instruction, response_schema):
+    """Contenido de Gemini -> mensajes estilo OpenAI. None si trae algo que no es texto (imágenes)."""
+    sistema = system_instruction or ""
+    if response_schema is not None:
+        esquema = json.dumps(response_schema.model_json_schema(), ensure_ascii=False)
+        sistema += ("\n\nRespondé SOLO con un objeto JSON válido (sin texto alrededor ni ```) "
+                    f"que cumpla este JSON Schema:\n{esquema}")
+    mensajes = [{"role": "system", "content": sistema}]
+    for item in (contents if isinstance(contents, list) else [contents]):
+        if isinstance(item, str):
+            mensajes.append({"role": "user", "content": item})
+        elif isinstance(item, types.Content):
+            textos = [getattr(pt, "text", None) for pt in (item.parts or [])]
+            if not textos or any(t is None for t in textos):
+                return None
+            mensajes.append({"role": "assistant" if item.role == "model" else "user", "content": "".join(textos)})
+        else:
+            return None
+    return mensajes
+
+async def _probar_compatible(nombre, mensajes, response_schema, deadline, por_intento):
+    cliente, modelo, extra = CLIENTES_COMPATIBLES[nombre]
+    restante = deadline - time.time()
+    if restante < MINIMO_PARA_INTENTAR_S:
+        raise Exception(f"sin tiempo para {nombre}")
+    log.info("IA_CALL", f"Invocando {nombre}/{modelo} (hasta {min(restante, por_intento):.0f}s)...")
+    inicio = time.time()
+    args = {"model": modelo, "messages": mensajes, "temperature": 0.2, "timeout": max(10, min(restante, por_intento))}
+    if response_schema is not None:
+        args["response_format"] = {"type": "json_object"}
+    if extra:
+        args["extra_body"] = extra
+    r = await cliente.chat.completions.create(**args)
+    texto = (r.choices[0].message.content or "").strip()
+    if response_schema is not None:
+        response_schema.model_validate_json(texto)  # si no cumple el formato, al siguiente proveedor
+    u = getattr(r, "usage", None)
+    gasto = f", tokens entrada={u.prompt_tokens} salida={u.completion_tokens}" if u else ""
+    log.success("IA_RES", f"Respuesta de {nombre}/{modelo} en {round((time.time() - inicio) * 1000)}ms{gasto}")
+    return _Respuesta(texto)
+
 async def generate_with_fallback(contents, system_instruction, response_schema=None, deadline=None, por_intento=None):
-    last_error = None
     if deadline is None:
         deadline = time.time() + PLAZO_SINCRONICO_S
     if por_intento is None:
         por_intento = POR_INTENTO_SINCRONICO_S
+    # Proveedores alternativos (solo texto), en el orden de IA_PROVEEDORES.
+    mensajes = _a_mensajes(contents, system_instruction, response_schema) if CLIENTES_COMPATIBLES else None
+    if mensajes is not None:
+        for nombre in IA_PROVEEDORES:
+            if nombre == "gemini":
+                break  # Gemini sigue abajo, con sus reintentos
+            if nombre not in CLIENTES_COMPATIBLES:
+                continue
+            try:
+                return await _probar_compatible(nombre, mensajes, response_schema, deadline, por_intento)
+            except Exception as e:
+                log.warn("IA_RETRY", f"Falla con {nombre}: {str(e)[:160]}. Pruebo el siguiente.")
+    return await _gemini_con_fallback(contents, system_instruction, response_schema, deadline, por_intento)
+
+async def _gemini_con_fallback(contents, system_instruction, response_schema, deadline, por_intento):
+    last_error = None
+    if not client:
+        raise Exception("No contestó ningún proveedor y falta GEMINI_API_KEY.")
 
     for model_name in MODELS_FALLBACK:
         for attempt in range(2):
