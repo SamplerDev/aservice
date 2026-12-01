@@ -412,8 +412,8 @@ class DatosReserva(BaseModel):
 class ChatRespuesta(BaseModel):
     respuesta: str = Field(description="El mensaje de WhatsApp para el cliente")
     fuera_de_tema: bool = Field(False, description="true solo si el mensaje del cliente no tiene NADA que ver con los viajes del catálogo, sus reservas o la agencia (ver regla 0)")
-    reserva_lista: bool = Field(False, description="true solo si el cliente quiere reservar y ya dio nombre y apellido, cantidad de pasajeros y la salida elegida")
-    reserva: Optional[DatosReserva] = None
+    quiere_reservar: bool = Field(False, description="true si el cliente quiere reservar, señar, comprar o anotarse a un viaje (ver regla 6)")
+    oferta_id: Optional[int] = Field(None, description="Si quiere reservar y ya está claro qué salida eligió: su id, tal como figura en 'salidas' del catálogo. Si no está claro, null")
 
 class ConfirmAction(str, Enum):
     APROBAR = "APROBAR"
@@ -923,23 +923,25 @@ REGLAS_CHAT = """
            mandes links en saludos ni en preguntas generales sin viajes, ni
            repitas un link que ya mandaste en la conversación salvo que lo
            pida.
-        6. RESERVAS. Si el cliente quiere reservar, señar, comprar o pagar:
-           a) Pedile en UN solo mensaje los datos que todavía no dio:
-              nombre y apellido, DNI, cantidad de pasajeros y qué salida
-              (fecha) elige. Si ya los dio antes en la charla, no los
-              vuelvas a pedir.
-           b) NUNCA pases datos de pago (CBU, alias, cuenta, link de pago),
+        6. RESERVAS. Los datos de la reserva los toma un formulario
+           automático del sistema, NO vos.
+           a) Si el cliente quiere reservar, señar, comprar o anotarse a un
+              viaje del catálogo: poné "quiere_reservar" en true y, si ya
+              está claro qué salida eligió, su id en "oferta_id". En
+              "respuesta" poné solo una línea corta (ej. "¡Genial! Te paso
+              los pasos para reservar."): el sistema sigue con las preguntas.
+           b) NUNCA pidas nombre, apellido, DNI, email, teléfono ni cantidad
+              de pasajeros: eso lo pide el formulario.
+           c) Si pregunta CÓMO se reserva, explicale que puede reservar por
+              este chat escribiendo "quiero reservar" y que un asesor le
+              confirma el lugar.
+           d) NUNCA pases datos de pago (CBU, alias, cuenta, link de pago),
               NUNCA pidas que pague o transfiera, y NUNCA digas que el lugar
               está reservado o confirmado: la disponibilidad la confirma un
               asesor.
-           c) Cuando ya tengas nombre y apellido, cantidad de pasajeros y la
-              salida elegida (el DNI si lo dio), poné reserva_lista en true y
-              completá "reserva" con esos datos; en oferta_id va el id de la
-              salida elegida. En ese caso "respuesta" puede ser una línea
-              corta: el sistema le manda al cliente el aviso de que sus
-              datos quedaron tomados.
-           d) Mientras falten datos, o si el cliente solo pregunta, dejá
-              reserva_lista en false.
+           e) Si en la charla aparece "[DNI]", "[email]" o "[teléfono]", son
+              datos del cliente que el sistema ocultó: no los pidas de nuevo
+              ni los menciones.
 """
 
 @app.post("/agent/chat", dependencies=[Depends(verify_internal_key)])
@@ -1015,11 +1017,13 @@ async def chat_agent(payload: ChatRequest):
         if salida.fuera_de_tema:
             log.info("CHAT_FUERA_DE_TEMA", "Mensaje fuera de tema: se responde el mensaje fijo.")
             salida = ChatRespuesta(respuesta=MENSAJE_FUERA_DE_TEMA, fuera_de_tema=True)
-        log.success("CHAT_RES", f"Respuesta generada en {duration}ms ({len(salida.respuesta)} caracteres, reserva_lista={salida.reserva_lista})")
+        log.success("CHAT_RES", f"Respuesta generada en {duration}ms ({len(salida.respuesta)} caracteres, quiere_reservar={salida.quiere_reservar})")
 
         return {
             "response": salida.respuesta,
-            "reserva": salida.reserva.model_dump() if (salida.reserva_lista and salida.reserva) else None,
+            "reserva": None,  # la toma el formulario de reservas de Node (sin IA)
+            "quiere_reservar": salida.quiere_reservar and not salida.fuera_de_tema,
+            "oferta_id": salida.oferta_id if salida.quiere_reservar else None,
             "fuera_de_tema": salida.fuera_de_tema
         }
 
