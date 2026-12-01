@@ -6,6 +6,7 @@ import base64
 import logging
 import json
 import asyncio
+import contextvars
 import httpx
 from datetime import datetime
 from enum import Enum
@@ -166,6 +167,52 @@ async def verify_internal_key(api_key: str = Security(api_key_header)):
         
     log.success("AUTH_OK", "Autenticación interna validada correctamente.")
     return api_key
+
+# Uso de IA de cada pedido (qué modelo contestó y cuántos tokens usó). Node
+# lo guarda para la vista "Uso de IA" del panel. El middleware crea la lista
+# y la devuelve en el header X-IA-Uso; el afiche (tarea de fondo) la manda
+# en el callback.
+_USO_IA = contextvars.ContextVar("uso_ia", default=None)
+
+def _anotar_uso(proveedor, modelo, ok, entrada=0, cache=0, salida=0, ms=None):
+    lista = _USO_IA.get()
+    if lista is None or len(lista) >= 10:
+        return
+    lista.append({"proveedor": proveedor, "modelo": modelo, "ok": bool(ok),
+                  "entrada": int(entrada or 0), "cache": int(cache or 0), "salida": int(salida or 0),
+                  "ms": int(ms) if ms is not None else None})
+
+# Orden de proveedores elegido en el panel para este pedido (header
+# X-IA-Orden, ej. "deepseek,gemini" o "gemini:gemini-3.6-flash"). Solo se
+# aceptan proveedores configurados acá; si no viene, IA_PROVEEDORES.
+_ORDEN_IA = contextvars.ContextVar("orden_ia", default=None)
+
+def _leer_orden(valor):
+    if not valor:
+        return None
+    orden = []
+    for tok in str(valor)[:300].split(","):
+        tok = tok.strip()
+        nombre, _, modelo = tok.partition(":")
+        nombre = nombre.lower()
+        if nombre == "gemini" and client and (not modelo or modelo in MODELS_FALLBACK):
+            orden.append(tok if modelo else "gemini")
+        elif nombre in CLIENTES_COMPATIBLES and not modelo:
+            orden.append(nombre)
+    return orden or None
+
+def _orden_actual():
+    return _ORDEN_IA.get() or IA_PROVEEDORES
+
+@app.middleware("http")
+async def registrar_uso_ia(request: Request, call_next):
+    lista = []
+    _USO_IA.set(lista)
+    _ORDEN_IA.set(_leer_orden(request.headers.get("x-ia-orden")))
+    response = await call_next(request)
+    if lista:
+        response.headers["X-IA-Uso"] = json.dumps(lista, ensure_ascii=True)
+    return response
 
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
@@ -393,13 +440,28 @@ async def _probar_compatible(nombre, mensajes, response_schema, deadline, por_in
         args["response_format"] = {"type": "json_object"}
     if extra:
         args["extra_body"] = extra
-    r = await cliente.chat.completions.create(**args)
+    try:
+        r = await cliente.chat.completions.create(**args)
+    except Exception:
+        _anotar_uso(nombre, modelo, False, ms=(time.time() - inicio) * 1000)
+        raise
     texto = (r.choices[0].message.content or "").strip()
-    if response_schema is not None:
-        response_schema.model_validate_json(texto)  # si no cumple el formato, al siguiente proveedor
+    ms = (time.time() - inicio) * 1000
     u = getattr(r, "usage", None)
-    gasto = f", tokens entrada={u.prompt_tokens} salida={u.completion_tokens}" if u else ""
-    log.success("IA_RES", f"Respuesta de {nombre}/{modelo} en {round((time.time() - inicio) * 1000)}ms{gasto}")
+    entrada = getattr(u, "prompt_tokens", 0) or 0
+    salida = getattr(u, "completion_tokens", 0) or 0
+    # Caché: DeepSeek lo informa como prompt_cache_hit_tokens; OpenAI, en prompt_tokens_details.
+    cache = getattr(u, "prompt_cache_hit_tokens", None)
+    if cache is None:
+        cache = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0) or 0
+    if response_schema is not None:
+        try:
+            response_schema.model_validate_json(texto)  # si no cumple el formato, al siguiente proveedor
+        except Exception:
+            _anotar_uso(nombre, modelo, False, entrada, cache, salida, ms)  # los tokens se cobran igual
+            raise
+    _anotar_uso(nombre, modelo, True, entrada, cache, salida, ms)
+    log.success("IA_RES", f"Respuesta de {nombre}/{modelo} en {round(ms)}ms, tokens entrada={entrada} (caché {cache}) salida={salida}")
     return _Respuesta(texto)
 
 async def generate_with_fallback(contents, system_instruction, response_schema=None, deadline=None, por_intento=None):
@@ -408,10 +470,14 @@ async def generate_with_fallback(contents, system_instruction, response_schema=N
     if por_intento is None:
         por_intento = POR_INTENTO_SINCRONICO_S
     # Proveedores alternativos (solo texto), en el orden de IA_PROVEEDORES.
+    orden = _orden_actual()
     mensajes = _a_mensajes(contents, system_instruction, response_schema) if CLIENTES_COMPATIBLES else None
+    gemini_primero = None
     if mensajes is not None:
-        for nombre in IA_PROVEEDORES:
+        for tok in orden:
+            nombre, _, modelo = tok.partition(":")
             if nombre == "gemini":
+                gemini_primero = modelo or None
                 break  # Gemini sigue abajo, con sus reintentos
             if nombre not in CLIENTES_COMPATIBLES:
                 continue
@@ -419,14 +485,18 @@ async def generate_with_fallback(contents, system_instruction, response_schema=N
                 return await _probar_compatible(nombre, mensajes, response_schema, deadline, por_intento)
             except Exception as e:
                 log.warn("IA_RETRY", f"Falla con {nombre}: {str(e)[:160]}. Pruebo el siguiente.")
-    return await _gemini_con_fallback(contents, system_instruction, response_schema, deadline, por_intento)
+    else:
+        g = next((t for t in orden if t.startswith("gemini")), "")
+        gemini_primero = g.partition(":")[2] or None
+    return await _gemini_con_fallback(contents, system_instruction, response_schema, deadline, por_intento, gemini_primero)
 
-async def _gemini_con_fallback(contents, system_instruction, response_schema, deadline, por_intento):
+async def _gemini_con_fallback(contents, system_instruction, response_schema, deadline, por_intento, primero=None):
     last_error = None
     if not client:
         raise Exception("No contestó ningún proveedor y falta GEMINI_API_KEY.")
+    modelos = ([primero] + [m for m in MODELS_FALLBACK if m != primero]) if primero in MODELS_FALLBACK else MODELS_FALLBACK
 
-    for model_name in MODELS_FALLBACK:
+    for model_name in modelos:
         for attempt in range(2):
             restante = deadline - time.time()
             if restante < MINIMO_PARA_INTENTAR_S:
@@ -456,12 +526,19 @@ async def _gemini_con_fallback(contents, system_instruction, response_schema, de
                 )
                 
                 duration = round((time.time() - start_time) * 1000, 2)
+                um = getattr(response, "usage_metadata", None)
+                _anotar_uso("gemini", model_name, True,
+                            getattr(um, "prompt_token_count", 0) or 0,
+                            getattr(um, "cached_content_token_count", 0) or 0,
+                            (getattr(um, "candidates_token_count", 0) or 0) + (getattr(um, "thoughts_token_count", 0) or 0),
+                            duration)
                 log.success("GEMINI_RES", f"Respuesta obtenida con {model_name} en {duration}ms")
                 return response
 
             except Exception as e:
                 last_error = e
                 err_str = str(e)
+                _anotar_uso("gemini", model_name, False, ms=(time.time() - start_time) * 1000)
                 log.warn("GEMINI_RETRY", f"Falla con {model_name}: {err_str[:120]}... Reintentando.")
                 
                 # 503/429: saturado un momento, se reintenta una vez el mismo
@@ -487,6 +564,8 @@ async def _gemini_con_fallback(contents, system_instruction, response_schema, de
 FLYER_PLAZO_S = float(os.getenv("FLYER_PLAZO_S", "270"))
 
 async def task_extract_flyer_and_notify(payload: FlyerPayload):
+    uso = []
+    _USO_IA.set(uso)  # lista propia: el header del pedido ya salió
     deadline = time.time() + FLYER_PLAZO_S
     try:
         log.info("GEMINI_TASK", f"Iniciando procesamiento de afiche para {mask_phone(payload.phone_number)}...")
@@ -553,7 +632,8 @@ async def task_extract_flyer_and_notify(payload: FlyerPayload):
                     json={
                         "phoneNumber": payload.phone_number,
                         "extractedData": datos_dict,
-                        "fuenteId": payload.fuente_id
+                        "fuenteId": payload.fuente_id,
+                        "uso": uso
                     },
                     headers={
                         "X-API-Key": INTERNAL_API_KEY,
@@ -574,7 +654,8 @@ async def task_extract_flyer_and_notify(payload: FlyerPayload):
                             "phoneNumber": payload.phone_number,
                             "error": True,
                             "message": f"Error procesando la imagen: {str(e)}"[:300],
-                            "fuenteId": payload.fuente_id
+                            "fuenteId": payload.fuente_id,
+                            "uso": uso
                         },
                         headers={
                             "X-API-Key": INTERNAL_API_KEY,
@@ -591,6 +672,15 @@ async def task_extract_flyer_and_notify(payload: FlyerPayload):
 @app.get("/health")
 async def health_check():
     return {"status": "OK", "service": "Python AI Microservice (Gemini)"}
+
+@app.get("/agent/proveedores", dependencies=[Depends(verify_internal_key)])
+async def proveedores_ia():
+    """Proveedores configurados acá (con su modelo) y el orden por defecto, para el panel."""
+    disponibles = [{"id": n, "proveedor": n, "modelo": m} for n, (_, m, _) in CLIENTES_COMPATIBLES.items()]
+    if client:
+        disponibles += [{"id": f"gemini:{m}", "proveedor": "gemini", "modelo": m} for m in MODELS_FALLBACK]
+    return {"por_defecto": [p for p in IA_PROVEEDORES if p == "gemini" or p in CLIENTES_COMPATIBLES] or ["gemini"],
+            "gemini_modelos": MODELS_FALLBACK if client else [], "disponibles": disponibles}
 
 @app.post("/agent/extract-flyer", dependencies=[Depends(verify_internal_key)])
 async def extract_flyer(payload: FlyerPayload, background_tasks: BackgroundTasks):
