@@ -7,6 +7,7 @@ import logging
 import json
 import asyncio
 import contextvars
+import re
 import httpx
 from datetime import datetime
 from enum import Enum
@@ -174,31 +175,66 @@ async def verify_internal_key(api_key: str = Security(api_key_header)):
 # en el callback.
 _USO_IA = contextvars.ContextVar("uso_ia", default=None)
 
-def _anotar_uso(proveedor, modelo, ok, entrada=0, cache=0, salida=0, ms=None):
+# Mismo "grupo" para todos los intentos de un pedido: el panel muestra qué
+# se pidió, quién respondió y por qué fallaron los anteriores.
+_GRUPO_IA = contextvars.ContextVar("grupo_ia", default=None)
+
+def _anotar_uso(proveedor, modelo, ok, entrada=0, cache=0, salida=0, ms=None, error=None):
     lista = _USO_IA.get()
     if lista is None or len(lista) >= 10:
         return
-    lista.append({"proveedor": proveedor, "modelo": modelo, "ok": bool(ok),
+    lista.append({"proveedor": proveedor, "modelo": modelo or "-", "ok": bool(ok),
                   "entrada": int(entrada or 0), "cache": int(cache or 0), "salida": int(salida or 0),
-                  "ms": int(ms) if ms is not None else None})
+                  "ms": int(ms) if ms is not None else None,
+                  "error": (error or None) and str(error)[:300],
+                  "grupo": _GRUPO_IA.get()})
+
+def _sin_claves(texto):
+    """Saca claves de API que algunos proveedores repiten en el mensaje de error."""
+    texto = re.sub(r"(sk-|AIza)[A-Za-z0-9_\-*.]{4,}", "[clave]", texto)
+    return re.sub(r"(?i)(key=|api[_-]?key[\"':= ]+)[^&\s\"',]+", r"\1[clave]", texto)
+
+def _motivo(e):
+    """Motivo legible de una falla: "Sin saldo: Insufficient Balance"."""
+    crudo = _sin_claves(f"{e}")
+    s = f"{type(e).__name__} {crudo}".lower()
+    codigo = getattr(e, "status_code", None) or getattr(e, "code", None)
+    if not isinstance(codigo, int):
+        m = re.search(r"\b([45]\d\d)\b", crudo)
+        codigo = int(m.group(1)) if m else None
+    if isinstance(e, asyncio.TimeoutError) or "timeout" in s or "timed out" in s or codigo == 504 or "deadline" in s:
+        etiqueta = "Tardó demasiado"
+    elif codigo == 402 or "insufficient balance" in s or "saldo" in s:
+        etiqueta = "Sin saldo"
+    elif codigo in (401, 403) or "api key" in s or "api_key" in s or "permission" in s or "unauthorized" in s:
+        etiqueta = "Clave inválida o sin permiso"
+    elif codigo == 429 or "rate limit" in s or "resource_exhausted" in s or "quota" in s:
+        etiqueta = "Límite de uso o cuota agotada"
+    elif codigo == 404 or "not found" in s or "does not exist" in s:
+        etiqueta = "Modelo inexistente o retirado"
+    elif codigo is not None and codigo >= 500 or "unavailable" in s or "overloaded" in s:
+        etiqueta = "Servicio saturado o caído"
+    elif "connect" in s or "network" in s or "dns" in s:
+        etiqueta = "Sin conexión con el proveedor"
+    elif codigo == 400 or "invalid" in s:
+        etiqueta = "Pedido rechazado"
+    else:
+        etiqueta = "Error"
+    return f"{etiqueta}: {crudo[:220]}" if crudo else etiqueta
 
 # Orden de proveedores elegido en el panel para este pedido (header
 # X-IA-Orden, ej. "deepseek,gemini" o "gemini:gemini-3.6-flash"). Solo se
 # aceptan proveedores configurados acá; si no viene, IA_PROVEEDORES.
 _ORDEN_IA = contextvars.ContextVar("orden_ia", default=None)
 
+_TOKEN_ORDEN = re.compile(r"^[a-z0-9._-]{1,40}(:[A-Za-z0-9._-]{1,80})?$")
+
 def _leer_orden(valor):
+    # Se aceptan aunque no estén configurados: así queda anotado por qué no
+    # respondió el elegido ("No configurado") en vez de saltearlo callado.
     if not valor:
         return None
-    orden = []
-    for tok in str(valor)[:300].split(","):
-        tok = tok.strip()
-        nombre, _, modelo = tok.partition(":")
-        nombre = nombre.lower()
-        if nombre == "gemini" and client and (not modelo or modelo in MODELS_FALLBACK):
-            orden.append(tok if modelo else "gemini")
-        elif nombre in CLIENTES_COMPATIBLES and not modelo:
-            orden.append(nombre)
+    orden = [t.strip() for t in str(valor)[:300].split(",") if _TOKEN_ORDEN.match(t.strip())][:5]
     return orden or None
 
 def _orden_actual():
@@ -208,6 +244,7 @@ def _orden_actual():
 async def registrar_uso_ia(request: Request, call_next):
     lista = []
     _USO_IA.set(lista)
+    _GRUPO_IA.set(secrets.token_hex(6))
     _ORDEN_IA.set(_leer_orden(request.headers.get("x-ia-orden")))
     response = await call_next(request)
     if lista:
@@ -432,6 +469,7 @@ async def _probar_compatible(nombre, mensajes, response_schema, deadline, por_in
     cliente, modelo, extra = CLIENTES_COMPATIBLES[nombre]
     restante = deadline - time.time()
     if restante < MINIMO_PARA_INTENTAR_S:
+        _anotar_uso(nombre, modelo, False, error="Sin tiempo: los modelos anteriores agotaron el plazo")
         raise Exception(f"sin tiempo para {nombre}")
     log.info("IA_CALL", f"Invocando {nombre}/{modelo} (hasta {min(restante, por_intento):.0f}s)...")
     inicio = time.time()
@@ -442,8 +480,8 @@ async def _probar_compatible(nombre, mensajes, response_schema, deadline, por_in
         args["extra_body"] = extra
     try:
         r = await cliente.chat.completions.create(**args)
-    except Exception:
-        _anotar_uso(nombre, modelo, False, ms=(time.time() - inicio) * 1000)
+    except Exception as e:
+        _anotar_uso(nombre, modelo, False, ms=(time.time() - inicio) * 1000, error=_motivo(e))
         raise
     texto = (r.choices[0].message.content or "").strip()
     ms = (time.time() - inicio) * 1000
@@ -458,7 +496,9 @@ async def _probar_compatible(nombre, mensajes, response_schema, deadline, por_in
         try:
             response_schema.model_validate_json(texto)  # si no cumple el formato, al siguiente proveedor
         except Exception:
-            _anotar_uso(nombre, modelo, False, entrada, cache, salida, ms)  # los tokens se cobran igual
+            # Los tokens se cobran igual.
+            _anotar_uso(nombre, modelo, False, entrada, cache, salida, ms,
+                        error=f"Respuesta con formato inválido: {_sin_claves(texto)[:160] or '(vacía)'}")
             raise
     _anotar_uso(nombre, modelo, True, entrada, cache, salida, ms)
     log.success("IA_RES", f"Respuesta de {nombre}/{modelo} en {round(ms)}ms, tokens entrada={entrada} (caché {cache}) salida={salida}")
@@ -471,15 +511,19 @@ async def generate_with_fallback(contents, system_instruction, response_schema=N
         por_intento = POR_INTENTO_SINCRONICO_S
     # Proveedores alternativos (solo texto), en el orden de IA_PROVEEDORES.
     orden = _orden_actual()
-    mensajes = _a_mensajes(contents, system_instruction, response_schema) if CLIENTES_COMPATIBLES else None
+    mensajes = _a_mensajes(contents, system_instruction, response_schema)  # None si trae imágenes
     gemini_primero = None
     if mensajes is not None:
         for tok in orden:
             nombre, _, modelo = tok.partition(":")
             if nombre == "gemini":
+                if modelo and modelo not in MODELS_FALLBACK:
+                    _anotar_uso("gemini", modelo, False, error=f"Modelo no habilitado: no está en GEMINI_MODELOS ({', '.join(MODELS_FALLBACK)})")
                 gemini_primero = modelo or None
                 break  # Gemini sigue abajo, con sus reintentos
             if nombre not in CLIENTES_COMPATIBLES:
+                _anotar_uso(nombre, os.getenv(f"{nombre.upper()}_MODEL") or PROVEEDORES_COMPATIBLES.get(nombre, {}).get("model"), False,
+                            error=f"No configurado: falta {nombre.upper()}_API_KEY en las variables de Vercel")
                 continue
             try:
                 return await _probar_compatible(nombre, mensajes, response_schema, deadline, por_intento)
@@ -501,6 +545,7 @@ async def _gemini_con_fallback(contents, system_instruction, response_schema, de
             restante = deadline - time.time()
             if restante < MINIMO_PARA_INTENTAR_S:
                 log.warn("GEMINI_SIN_TIEMPO", f"Quedan {restante:.0f}s: no se prueba {model_name}.")
+                _anotar_uso("gemini", model_name, False, error="Sin tiempo: los modelos anteriores agotaron el plazo")
                 ultimo = f" Último error: {str(last_error)[:200]}" if last_error else ""
                 raise Exception(f"Gemini tardó demasiado en responder (servicio saturado). Probá de nuevo en unos minutos.{ultimo}")
             try:
@@ -538,7 +583,7 @@ async def _gemini_con_fallback(contents, system_instruction, response_schema, de
             except Exception as e:
                 last_error = e
                 err_str = str(e)
-                _anotar_uso("gemini", model_name, False, ms=(time.time() - start_time) * 1000)
+                _anotar_uso("gemini", model_name, False, ms=(time.time() - start_time) * 1000, error=_motivo(e))
                 log.warn("GEMINI_RETRY", f"Falla con {model_name}: {err_str[:120]}... Reintentando.")
                 
                 # 503/429: saturado un momento, se reintenta una vez el mismo
@@ -566,6 +611,7 @@ FLYER_PLAZO_S = float(os.getenv("FLYER_PLAZO_S", "270"))
 async def task_extract_flyer_and_notify(payload: FlyerPayload):
     uso = []
     _USO_IA.set(uso)  # lista propia: el header del pedido ya salió
+    _GRUPO_IA.set(secrets.token_hex(6))
     deadline = time.time() + FLYER_PLAZO_S
     try:
         log.info("GEMINI_TASK", f"Iniciando procesamiento de afiche para {mask_phone(payload.phone_number)}...")
